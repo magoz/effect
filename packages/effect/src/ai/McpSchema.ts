@@ -1659,6 +1659,7 @@ export type EventDelivery = typeof EventDelivery.Type
  */
 export const EventDescriptor = Schema.Struct({
   name: Schema.String,
+  title: optional(Schema.String),
   description: optional(Schema.String),
   delivery: Schema.Array(EventDelivery),
   inputSchema: UnknownObject,
@@ -1700,6 +1701,45 @@ export const EventOccurrence = Schema.Struct({
  * @since 4.1.6
  */
 export type EventOccurrence = typeof EventOccurrence.Type
+
+/**
+ * A webhook subscription as `events/subscribe` grants or refreshes it.
+ *
+ * **Details**
+ *
+ * `id` names the subscription on every delivery. The subscription ends at
+ * `refreshBefore` unless it is subscribed again before then, and `null` means
+ * that it does not expire. `cursor` is safe to save and to pass on the next
+ * refresh; an absent one means `null`, for an event type without replay.
+ * `truncated` says that events after the given cursor were skipped.
+ *
+ * @stability unstable
+ * @category events
+ * @since 4.1.6
+ */
+export const EventSubscription = Schema.Struct({
+  id: Schema.String,
+  refreshBefore: Schema.NullOr(Schema.String),
+  cursor: optional(Schema.NullOr(Schema.String)),
+  truncated: Schema.Boolean,
+  deliveryStatus: optional(Schema.Struct({
+    active: Schema.Boolean,
+    lastDeliveryAt: optional(Schema.NullOr(Schema.String)),
+    lastError: optional(Schema.NullOr(Schema.String)),
+    failedSince: optional(Schema.NullOr(Schema.String)),
+    throttled: optional(Schema.Boolean),
+    retryAfterMs: optional(Schema.Int)
+  }))
+})
+
+/**
+ * The type of {@link EventSubscription}.
+ *
+ * @stability unstable
+ * @category events
+ * @since 4.1.6
+ */
+export type EventSubscription = typeof EventSubscription.Type
 
 // =============================================================================
 // Prompts

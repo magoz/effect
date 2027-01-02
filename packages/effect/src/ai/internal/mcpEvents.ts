@@ -17,7 +17,10 @@ import * as PublicMcpSchema from "../McpSchema.ts"
 import type * as McpCore from "./mcpCore.ts"
 import * as Stateless from "./mcpSchema/v2026_07_28.ts"
 
-const EXTENSION_ID = "io.modelcontextprotocol/events"
+/**
+ * @internal
+ */
+export const EXTENSION_ID = "io.modelcontextprotocol/events"
 
 /**
  * Adds the extension declaration while any event type is registered. The
@@ -113,10 +116,7 @@ export class SubscribeEvents extends Rpc.make("events/subscribe", {
   success: Schema.StructWithRest(
     Schema.Struct({
       ...Stateless.ResultMeta,
-      id: Schema.String,
-      refreshBefore: Schema.NullOr(Schema.String),
-      cursor: Cursor,
-      truncated: Schema.Boolean
+      ...PublicMcpSchema.EventSubscription.fields
     }),
     [Stateless.UnknownObject]
   ),

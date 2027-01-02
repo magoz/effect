@@ -1,11 +1,11 @@
 /**
  * Connects to MCP servers with scoped Effect clients.
  *
- * Clients discover tools, prompts, resources and Agent Skills using the protocol revision
- * selected by their transport. `callTool` returns tool-reported errors as results; supplying a schema
+ * Clients discover tools, prompts, resources, Agent Skills and event types using the protocol
+ * revision selected by their transport. `callTool` returns tool-reported errors as results; supplying a schema
  * turns them into a `ToolError` reason that retains the original result. Transport and
- * protocol failures fail the Effect. Interactive server requests, subscriptions, OAuth
- * and retries are not included.
+ * protocol failures fail the Effect. Events arrive by webhook, which `McpWebhook` verifies.
+ * Interactive server requests, open subscription streams, OAuth and retries are not included.
  *
  * @stability experimental
  * @since 4.0.6
@@ -29,10 +29,12 @@ import * as Predicate from "../Predicate.ts"
 import type * as ChildProcess from "../process/ChildProcess.ts"
 import { ChildProcessSpawner } from "../process/ChildProcessSpawner.ts"
 import * as Queue from "../Queue.ts"
+import * as Redacted from "../Redacted.ts"
 import type * as Rpc from "../rpc/Rpc.ts"
 import * as Schema from "../Schema.ts"
 import type * as Scope from "../Scope.ts"
 import * as Stream from "../Stream.ts"
+import * as McpEvents from "./internal/mcpEvents.ts"
 import { BASE64_SENTINEL_PREFIX, BASE64_SENTINEL_SUFFIX } from "./internal/mcpProtocol.ts"
 import * as McpSkills from "./internal/mcpSkills.ts"
 import {
@@ -192,6 +194,53 @@ export interface McpClient {
     options?: { readonly timeout?: Duration.Input | undefined }
   ) => Effect.Effect<McpSchema.ReadResourceResult, McpClientError>
   /**
+   * Returns every event type as one snapshot with the same bounds as `listTools`, or none
+   * when the server does not declare the Events extension. Requires
+   * `extensions: { events: true }`, as do the other event methods.
+   */
+  readonly listEvents: (
+    options?: {
+      readonly timeout?: Duration.Input | undefined
+      readonly limits?: {
+        readonly maxPages?: number | undefined
+        readonly maxItems?: number | undefined
+      } | undefined
+    }
+  ) => Effect.Effect<ReadonlyArray<McpSchema.EventDescriptor>, McpClientError>
+  /**
+   * Asks the server to POST an event type's occurrences to `url`, signed with `secret` (see
+   * `McpWebhook.makeSecret`). Subscribing again with the same event, arguments and URL
+   * refreshes the subscription, which its `refreshBefore` requires. `cursor` is the last one
+   * saved, and starts from now when absent. `maxAge` bounds how far back the replay goes.
+   * `ttl` suggests a lifetime, and an infinite one asks for no expiry. The server may verify
+   * the endpoint during this request, so the endpoint must know the secret before it is sent.
+   * Unbounded unless `timeout` is supplied.
+   */
+  readonly subscribeEvent: (
+    params: {
+      readonly event: McpSchema.EventDescriptor
+      readonly arguments?: Readonly<Record<string, unknown>> | undefined
+      readonly url: string | URL
+      readonly secret: Redacted.Redacted<string>
+      readonly cursor?: string | null | undefined
+      readonly maxAge?: Duration.Input | undefined
+      readonly ttl?: Duration.Input | undefined
+    },
+    options?: { readonly timeout?: Duration.Input | undefined }
+  ) => Effect.Effect<McpSchema.EventSubscription, McpClientError>
+  /**
+   * Ends the subscription with the same event, arguments and URL. Unbounded unless `timeout`
+   * is supplied.
+   */
+  readonly unsubscribeEvent: (
+    params: {
+      readonly event: McpSchema.EventDescriptor
+      readonly arguments?: Readonly<Record<string, unknown>> | undefined
+      readonly url: string | URL
+    },
+    options?: { readonly timeout?: Duration.Input | undefined }
+  ) => Effect.Effect<void, McpClientError>
+  /**
    * Calls a discovered tool, optionally decoding with a schema. Errors retain the full result.
    * Unbounded unless `timeout` is supplied.
    */
@@ -244,11 +293,11 @@ export const isMcpClient = (value: unknown): value is McpClient => Predicate.has
  * `name`, `version` and the optional `title`, `description`, `websiteUrl` and
  * `icons` identify the client to the server. `timeout` defaults to 60 seconds
  * and bounds initialization and each complete `listTools`, `listPrompts`,
- * `listResources`, `listSkills` or `readResourceDirectory` scan.
+ * `listResources`, `listSkills`, `readResourceDirectory` or `listEvents` scan.
  * `discoveryLimits` sets the default scan limits of 100 pages and 10,000
- * items. `callTool`, `getPrompt`, `readResource`, `getSkill` and
- * `readSkillResource` have no deadline unless their own `timeout` option is
- * supplied.
+ * items. `callTool`, `getPrompt`, `readResource`, `getSkill`,
+ * `readSkillResource`, `subscribeEvent` and `unsubscribeEvent` have no deadline
+ * unless their own `timeout` option is supplied.
  *
  * `extensions` selects the protocol extensions the client declares. With
  * `skills: true` it declares the Skills extension (SEP-2640) and enables
@@ -257,6 +306,11 @@ export const isMcpClient = (value: unknown): value is McpClient => Predicate.has
  * server that declares the extension too, and skill entries are checked
  * against its rules. `readSkillResource` checks digests with SHA-256 on
  * `crypto.subtle`.
+ *
+ * With `events: true` it declares the Events extension (SEP-3415) and enables
+ * `listEvents`, `subscribeEvent` and `unsubscribeEvent` on revision
+ * `2026-07-28`; without it they fail with a `ConfigurationError`.
+ *
  * Schema decoding requires the schema's services from the caller.
  *
  * @stability experimental
@@ -277,6 +331,7 @@ export const make: (options: {
   } | undefined
   readonly extensions?: {
     readonly skills?: boolean | undefined
+    readonly events?: boolean | undefined
   } | undefined
 }) => Effect.Effect<
   McpClient,
@@ -311,7 +366,16 @@ export const make: (options: {
   // Modern requests carry the client identity in every request.
   // https://modelcontextprotocol.io/specification/2026-07-28/basic/index
   const skillsEnabled = options.extensions?.skills === true
-  const clientCapabilities = skillsEnabled ? { extensions: { [McpSkills.EXTENSION_ID]: {} } } : {}
+  const eventsEnabled = options.extensions?.events === true
+  const declaresEvents = eventsEnabled && modern
+  const clientCapabilities = skillsEnabled || declaresEvents
+    ? {
+      extensions: {
+        ...(skillsEnabled ? { [McpSkills.EXTENSION_ID]: {} } : undefined),
+        ...(declaresEvents ? { [McpEvents.EXTENSION_ID]: {} } : undefined)
+      }
+    }
+    : {}
   const meta = {
     "io.modelcontextprotocol/protocolVersion": version,
     "io.modelcontextprotocol/clientInfo": clientInfo,
@@ -321,7 +385,7 @@ export const make: (options: {
   const request = Effect.fnUntraced(function*<A>(
     method: string,
     params: Record<string, unknown>,
-    tool?: McpSchema.Tool
+    target?: RequestTarget
   ): Effect.fn.Return<A, McpClientError> {
     const rpc = protocol.clientRpcs.requests.get(method) as Rpc.AnyWithProps | undefined
     if (rpc === undefined) {
@@ -336,7 +400,7 @@ export const make: (options: {
 
     const response = yield* transport.request(
       { jsonrpc: "2.0", id: nextId++, method, params: payload as Readonly<Record<string, unknown>> },
-      tool
+      target
     )
     if ("error" in response) {
       return yield* fail(
@@ -586,6 +650,64 @@ export const make: (options: {
     (effect, _params, callOptions) => withDeadline(effect, "resources/read", callOptions?.timeout)
   )
 
+  // The extension builds on revision 2026-07-28.
+  const servesEvents = modern && isRecord(capabilities.extensions?.[McpEvents.EXTENSION_ID])
+  const requireEventsOption = eventsEnabled ? Effect.void : Effect.fail(
+    fail(new ConfigurationError({ description: "MCP event methods require extensions: { events: true }" }))
+  )
+
+  const listEvents = Effect.fnUntraced(
+    function*(options?: DiscoveryOptions) {
+      yield* requireEventsOption
+      const limits = yield* resolveDiscoveryLimits(options?.limits, discoveryLimits)
+      if (!servesEvents) return []
+      const events = yield* paginate<"events", McpSchema.EventDescriptor>("events", "events/list", "events", {}, limits)
+      return events.filter((event) => transport.isCallable(event))
+    },
+    (effect, callOptions) => withDeadline(effect, "events discovery", callOptions?.timeout ?? timeout)
+  )
+
+  const callEvent = Effect.fnUntraced(function*<A>(
+    method: string,
+    params: Pick<Parameters<McpClient["unsubscribeEvent"]>[0], "event" | "arguments">,
+    rest: Record<string, unknown>
+  ) {
+    yield* requireEventsOption
+    if (!servesEvents) {
+      return yield* unsupported("Server does not declare the MCP Events extension on revision 2026-07-28")
+    }
+    return yield* request<A>(method, {
+      name: params.event.name,
+      ...(params.arguments === undefined ? {} : { arguments: params.arguments }),
+      ...rest
+    }, params.event)
+  })
+
+  const subscribeEvent: McpClient["subscribeEvent"] = (params, callOptions) =>
+    Effect.suspend(() =>
+      callEvent<unknown>("events/subscribe", params, {
+        delivery: { mode: "webhook", url: String(params.url), secret: Redacted.value(params.secret) },
+        cursor: params.cursor ?? null,
+        // JSON has no infinity: an unbounded replay sends no bound, and no expiry is asked for with null.
+        ...(params.maxAge === undefined || Duration.toMillis(params.maxAge) === Infinity
+          ? {}
+          : { maxAgeMs: wireMillis(params.maxAge) }),
+        ...(params.ttl === undefined ? {} : { ttlMs: wireMillis(params.ttl) })
+      })
+    ).pipe(
+      // Leaves out the envelope that the result came in.
+      Effect.flatMap((result) =>
+        decodeUnknown(McpSchema.EventSubscription, result) as Effect.Effect<McpSchema.EventSubscription, McpClientError>
+      ),
+      (effect) => withDeadline(effect, "events/subscribe", callOptions?.timeout)
+    )
+
+  const unsubscribeEvent: McpClient["unsubscribeEvent"] = (params, callOptions) =>
+    callEvent("events/unsubscribe", params, { delivery: { url: String(params.url) } }).pipe(
+      Effect.asVoid,
+      (effect) => withDeadline(effect, "events/unsubscribe", callOptions?.timeout)
+    )
+
   const listTools = list<"tools", McpSchema.Tool>("tools")
 
   const callTool = Effect.fnUntraced(
@@ -645,6 +767,9 @@ export const make: (options: {
     getSkill,
     readResourceDirectory,
     readSkillResource,
+    listEvents,
+    subscribeEvent,
+    unsubscribeEvent,
     callTool: callTool as McpClient["callTool"]
   }
 })
@@ -837,15 +962,18 @@ export const Transport: Context.Service<Transport, Transport> = Context.Service<
 export interface Transport {
   readonly [TransportTypeId]: typeof TransportTypeId
   readonly protocol: McpProtocol.ProtocolAdapter<ProtocolVersion>
-  /** Sends a request and waits for its response. `tool` supplies header routing for tool calls. */
+  /**
+   * Sends a request and waits for its response. `target` is the tool or event type it is for,
+   * whose input schema supplies header routing.
+   */
   readonly request: (
     message: McpSchema.JsonRpcRequest,
-    tool?: McpSchema.Tool
+    target?: McpSchema.Tool | McpSchema.EventDescriptor
   ) => Effect.Effect<McpSchema.JsonRpcResponse, McpClientError>
   /** Sends a notification without waiting for a reply. */
   readonly notify: (message: McpSchema.JsonRpcNotification) => Effect.Effect<void, McpClientError>
-  /** Returns whether the transport can route a call to the tool. */
-  readonly isCallable: (tool: McpSchema.Tool) => boolean
+  /** Returns whether the transport can route a request to the tool or event type. */
+  readonly isCallable: (target: McpSchema.Tool | McpSchema.EventDescriptor) => boolean
 }
 
 /**
@@ -1010,6 +1138,7 @@ export const layerStdio: (options: {
   } | undefined
   readonly extensions?: {
     readonly skills?: boolean | undefined
+    readonly events?: boolean | undefined
   } | undefined
   readonly command: ChildProcess.Command
   readonly protocol: McpProtocol.ProtocolAdapter<ProtocolVersion>
@@ -1077,11 +1206,11 @@ export const http: (options: {
     })
 
     // Posts one message and returns the successful response, tracking legacy sessions.
-    const send = Effect.fnUntraced(function*(message: McpSchema.JsonRpcMessage, tool?: McpSchema.Tool) {
+    const send = Effect.fnUntraced(function*(message: McpSchema.JsonRpcMessage, target?: RequestTarget) {
       if (failed !== undefined) return yield* failed
       const body = yield* encodeMessage(message, maxBytes)
       const request = HttpClientRequest.post(options.url).pipe(
-        HttpClientRequest.setHeaders({ ...headers(), ...(modern ? yield* routingHeaders(message, tool) : {}) }),
+        HttpClientRequest.setHeaders({ ...headers(), ...(modern ? yield* routingHeaders(message, target) : {}) }),
         HttpClientRequest.bodyText(body, "application/json")
       )
       const response = yield* client.execute(request).pipe(
@@ -1186,11 +1315,11 @@ export const http: (options: {
     return {
       [TransportTypeId]: TransportTypeId,
       protocol: options.protocol,
-      isCallable: (tool) => !modern || headerParameters(tool) !== undefined,
+      isCallable: (target) => !modern || headerParameters(target) !== undefined,
       notify,
-      request: (message, tool) =>
+      request: (message, target) =>
         exchange(
-          send(message, tool).pipe(
+          send(message, target).pipe(
             Effect.flatMap((response) =>
               response.status === 202 || response.status === 204
                 ? fail(new ProtocolError({ description: "MCP request received no response" }))
@@ -1251,6 +1380,7 @@ export const layerHttp: (options: {
   } | undefined
   readonly extensions?: {
     readonly skills?: boolean | undefined
+    readonly events?: boolean | undefined
   } | undefined
   readonly url: string | URL
   readonly protocol: McpProtocol.ProtocolAdapter<ProtocolVersion>
@@ -1279,6 +1409,8 @@ const decoder = new TextDecoder()
 type Protocol = McpProtocol.ProtocolAdapter<ProtocolVersion>
 
 type Options = Parameters<typeof make>[0]
+
+type RequestTarget = Parameters<Transport["request"]>[1]
 
 type Capability = "tools" | "prompts" | "resources"
 
@@ -1318,6 +1450,11 @@ const resolveDiscoveryLimits = (
 
 const validationError = (cause: Schema.SchemaError) =>
   fail(new ValidationError({ description: "Invalid MCP payload", cause }))
+
+const wireMillis = (input: Duration.Input) => {
+  const millis = Duration.toMillis(input)
+  return millis === Infinity ? null : Math.round(millis)
+}
 
 const isRecord = Predicate.isReadonlyObject
 const decodeMessage = Schema.decodeUnknownEffect(McpSchema.JsonRpcMessage, { onExcessProperty: "error" })
@@ -1458,7 +1595,7 @@ const SCHEMA_ARRAY_KEYWORDS = new Set(["allOf", "anyOf", "oneOf", "prefixItems",
 // Collects `x-mcp-header` annotations along chains of `properties` keys, or
 // returns undefined when an annotation is invalid or found anywhere else.
 // https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#schema-extension
-const headerParameters = (tool: McpSchema.Tool): ReadonlyArray<HeaderParameter> | undefined => {
+const headerParameters = (target: NonNullable<RequestTarget>): ReadonlyArray<HeaderParameter> | undefined => {
   const parameters: Array<HeaderParameter> = []
   const names = new Set<string>()
 
@@ -1487,25 +1624,26 @@ const headerParameters = (tool: McpSchema.Tool): ReadonlyArray<HeaderParameter> 
     })
   }
 
-  return visit(tool.inputSchema, []) ? parameters : undefined
+  return visit(target.inputSchema, []) ? parameters : undefined
 }
 
-const routingHeaders = Effect.fnUntraced(function*(message: McpSchema.JsonRpcMessage, tool?: McpSchema.Tool) {
+// Requests whose `params.name` is mirrored, and those whose arguments may be.
+const NAMED_METHODS = new Set(["tools/call", "prompts/get", "events/subscribe", "events/unsubscribe"])
+const ARGUMENT_METHODS = new Set(["tools/call", "events/subscribe", "events/unsubscribe"])
+
+const routingHeaders = Effect.fnUntraced(function*(message: McpSchema.JsonRpcMessage, target?: RequestTarget) {
   if (!("method" in message)) return {}
   const headers: Record<string, string> = { "mcp-method": message.method }
   const params = message.params ?? {}
   const name = message.method === "resources/read" ? params.uri : params.name
-  if (
-    typeof name === "string" &&
-    (message.method === "tools/call" || message.method === "prompts/get" || message.method === "resources/read")
-  ) {
+  if (typeof name === "string" && (NAMED_METHODS.has(message.method) || message.method === "resources/read")) {
     headers["mcp-name"] = headerValue(name)
   }
-  if (message.method !== "tools/call") return headers
+  if (!ARGUMENT_METHODS.has(message.method)) return headers
 
-  const parameters = tool === undefined ? undefined : headerParameters(tool)
+  const parameters = target === undefined ? undefined : headerParameters(target)
   if (parameters === undefined) {
-    return yield* fail(new UnsupportedError({ description: "Tool has invalid x-mcp-header annotations" }))
+    return yield* fail(new UnsupportedError({ description: "Input schema has invalid x-mcp-header annotations" }))
   }
   for (const { header, path, type } of parameters) {
     let value: unknown = params.arguments

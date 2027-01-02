@@ -108,6 +108,12 @@ export * as McpServer from "./McpServer.ts"
 export * as McpTest from "./McpTest.ts"
 
 /**
+ * @stability experimental
+ * @since 4.1.6
+ */
+export * as McpWebhook from "./McpWebhook.ts"
+
+/**
  * @stability unstable
  * @since 4.0.0
  */

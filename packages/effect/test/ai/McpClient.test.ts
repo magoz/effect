@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
-import { type Cause, Context, Deferred, Effect, Fiber, Layer, Queue, Schema, Sink, Stream } from "effect"
+import { type Cause, Context, Deferred, Effect, Fiber, Layer, Queue, Redacted, Schema, Sink, Stream } from "effect"
 import {
   LanguageModel,
   McpClient,
@@ -13,6 +13,7 @@ import {
 } from "effect/ai"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientError from "effect/http/HttpClientError"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import type * as HttpRouter from "effect/http/HttpRouter"
@@ -21,6 +22,7 @@ import * as Spawner from "effect/process/ChildProcessSpawner"
 import * as Stdio from "effect/Stdio"
 import * as TestClock from "effect/testing/TestClock"
 import { createHash } from "node:crypto"
+import { inspect } from "node:util"
 import { makeHttpHarness, MCP_ENDPOINT } from "./McpServer/TestUtils/McpHttpHarness.ts"
 import { makeServerLayer } from "./McpServer/TestUtils/McpServerLayer.ts"
 import * as TestUtils from "./utils.ts"
@@ -759,7 +761,7 @@ const scriptedHttp = Effect.fnUntraced(function*(
     readonly protocol?: McpProtocol.ProtocolAdapter<McpClient.ProtocolVersion> | undefined
     readonly filterStatusOk?: boolean | undefined
     readonly discoveryLimits?: Parameters<typeof McpClient.make>[0]["discoveryLimits"]
-    readonly extensions?: { readonly skills?: boolean | undefined } | undefined
+    readonly extensions?: Parameters<typeof McpClient.make>[0]["extensions"]
   } = {}
 ) {
   const sent: Array<{
@@ -1203,5 +1205,158 @@ describe("McpClient skills", () => {
       const unlisted = yield* client.readSkillResource({ skill, uri: "skill://refunds/extra.md" }).pipe(Effect.flip)
       assert.strictEqual(unlisted.reason._tag, "ValidationError")
       assert.isFalse(sent.some(({ message }) => methodOf(message) === "resources/read"))
+    }))
+})
+
+// https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx
+describe("McpClient events", () => {
+  const eventsDiscovery = {
+    ...discoverResult,
+    capabilities: { extensions: { "io.modelcontextprotocol/events": {} } }
+  }
+  const descriptor: McpSchema.EventDescriptor = {
+    name: "incident.created",
+    title: "Incident created",
+    delivery: ["webhook"],
+    inputSchema: { type: "object", properties: { region: { type: "string", "x-mcp-header": "Region" } } },
+    payloadSchema: { type: "object" }
+  }
+  const secret = Redacted.make(`whsec_${Buffer.alloc(32, 7).toString("base64")}`)
+  const url = "https://hooks.example.com/mcp"
+
+  const scriptedEvents = (
+    extensions: Parameters<typeof McpClient.make>[0]["extensions"],
+    discovery: unknown = eventsDiscovery
+  ) =>
+    scriptedHttp((message) =>
+      message.method === "server/discover"
+        ? jsonRpcResult(message, discovery)
+        : jsonRpcResult(
+          message,
+          {
+            "events/list": {
+              resultType: "complete",
+              events: [
+                descriptor,
+                {
+                  ...descriptor,
+                  name: "misrouted",
+                  inputSchema: { type: "object", items: { type: "string", "x-mcp-header": "Region" } }
+                }
+              ]
+            },
+            // A server without replay may leave the cursor out.
+            "events/subscribe": {
+              resultType: "complete",
+              id: "sub_1",
+              refreshBefore: null,
+              truncated: false,
+              deliveryStatus: { active: true, lastDeliveryAt: null, lastError: null }
+            },
+            "events/unsubscribe": { resultType: "complete" }
+          }[message.method]
+        ), { extensions })
+
+  it.effect("should list routable events, and subscribe and unsubscribe with their routing headers", () =>
+    Effect.gen(function*() {
+      const { client, sent } = yield* scriptedEvents({ events: true })
+      const events = yield* client.listEvents()
+      assert.deepStrictEqual(events, [descriptor])
+      const target = { event: events[0], arguments: { region: "eu" }, url }
+
+      assert.deepStrictEqual(yield* client.subscribeEvent({ ...target, secret }), {
+        id: "sub_1",
+        refreshBefore: null,
+        truncated: false,
+        deliveryStatus: { active: true, lastDeliveryAt: null, lastError: null }
+      })
+      yield* client.subscribeEvent({ ...target, secret, cursor: "c1", maxAge: "5 minutes", ttl: "1 hour" })
+      yield* client.subscribeEvent({ ...target, secret, maxAge: Infinity, ttl: Infinity })
+      for (const negative of [{ ttl: -Infinity }, { maxAge: -Infinity }, { ttl: -1 }, { maxAge: -1 }]) {
+        const error = yield* client.subscribeEvent({ ...target, secret, ...negative }).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag, "ValidationError")
+      }
+      yield* client.unsubscribeEvent(target)
+
+      const delivery = { mode: "webhook", url, secret: Redacted.value(secret) }
+      const named = { name: "incident.created", arguments: { region: "eu" } }
+      const calls = sent.slice(2)
+      assert.deepStrictEqual(
+        calls.map(({ message }) => {
+          const { _meta, ...params } = (message as McpSchema.JsonRpcRequest).params!
+          return [methodOf(message), params]
+        }),
+        [
+          ["events/subscribe", { ...named, delivery, cursor: null }],
+          ["events/subscribe", { ...named, delivery, cursor: "c1", maxAgeMs: 300_000, ttlMs: 3_600_000 }],
+          ["events/subscribe", { ...named, delivery, cursor: null, ttlMs: null }],
+          ["events/unsubscribe", { ...named, delivery: { url } }]
+        ]
+      )
+      for (const { request } of calls) {
+        assert.strictEqual(request.headers["mcp-name"], "incident.created")
+        assert.strictEqual(request.headers["mcp-param-region"], "eu")
+      }
+    }))
+
+  it.effect("should not show the secret when subscribing fails", () =>
+    Effect.gen(function*() {
+      const failing = HttpClient.make((request) =>
+        Effect.suspend(() => {
+          assert(request.body._tag === "Uint8Array")
+          const message = JSON.parse(new TextDecoder().decode(request.body.body))
+          return message.method === "server/discover"
+            ? Effect.succeed(HttpClientResponse.fromWeb(request, jsonRpcResult(message, eventsDiscovery)))
+            : Effect.fail(
+              new HttpClientError.HttpClientError({ reason: new HttpClientError.TransportError({ request }) })
+            )
+        })
+      )
+      const client = yield* McpClient.make({ ...clientInfo, extensions: { events: true } }).pipe(
+        Effect.provideServiceEffect(
+          McpClient.Transport,
+          McpClient.http({ url: MCP_ENDPOINT, protocol: McpProtocol.v2026_07_28 }).pipe(
+            Effect.provideService(HttpClient.HttpClient, failing)
+          )
+        )
+      )
+      const error = yield* client.subscribeEvent({ event: descriptor, url, secret }).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "TransportError")
+      for (const shown of [String(error), JSON.stringify(error), inspect(error, { depth: 10 })]) {
+        assert.notInclude(shown, Redacted.value(secret).slice(6))
+      }
+    }))
+
+  it.effect("should use the extension only when it is enabled and the server declares it", () =>
+    Effect.gen(function*() {
+      const methods = (client: McpClient.McpClient) => {
+        const target = { event: descriptor, url }
+        return [client.subscribeEvent({ ...target, secret }), client.unsubscribeEvent(target)]
+      }
+
+      const disabled = yield* scriptedEvents(undefined)
+      for (const effect of [disabled.client.listEvents(), ...methods(disabled.client)]) {
+        assert.strictEqual(
+          (yield* Effect.flip<unknown, McpClientError.McpClientError, never>(effect)).reason._tag,
+          "ConfigurationError"
+        )
+      }
+
+      const undeclared = yield* scriptedEvents({ events: true, skills: true }, discoverResult)
+      assert.deepStrictEqual(yield* undeclared.client.listEvents(), [])
+      for (const effect of methods(undeclared.client)) {
+        assert.strictEqual(
+          (yield* Effect.flip<unknown, McpClientError.McpClientError, never>(effect)).reason._tag,
+          "UnsupportedError"
+        )
+      }
+
+      for (const { sent } of [disabled, undeclared]) {
+        assert.deepStrictEqual(sent.map(({ message }) => methodOf(message)), ["server/discover"])
+      }
+      const meta = (undeclared.sent[0].message as McpSchema.JsonRpcRequest).params!._meta as Record<string, unknown>
+      assert.deepStrictEqual(meta["io.modelcontextprotocol/clientCapabilities"], {
+        extensions: { "io.modelcontextprotocol/skills": {}, "io.modelcontextprotocol/events": {} }
+      })
     }))
 })
